@@ -6,20 +6,19 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
-# Pořadí = priorita (první zdroj v seznamu má přednost)
+# Zdroje s reálným TV programem (EPGShare01 má plné popisky pořadů pro CZ/SK/HU)
 EPG_URLS = [
-    "https://epg.pw/xmltv/epg_CZ.xml.gz",
-    "https://epg.pw/xmltv/epg_SK.xml.gz",
-    "https://epg.pw/xmltv/epg_HU.xml.gz",
-    "https://www.open-epg.com/files/czech1.xml.gz",
-    "https://www.open-epg.com/files/czech2.xml.gz",
-    "https://www.open-epg.com/files/slovakia1.xml.gz",
-    "https://www.open-epg.com/files/hungary1.xml.gz",
+    "https://epgshare01.online/epgshare01/epg_ripper_CZ1.xml.gz",
+    "https://epgshare01.online/epgshare01/epg_ripper_SK1.xml.gz",
+    "https://epgshare01.online/epgshare01/epg_ripper_HU1.xml.gz",
+    "https://epgshare01.online/epgshare01/epg_ripper_ALL_SOURCES1.xml.gz",
 ]
 
-# Vynucení konkrétního zdroje pro vybrané channel_id (pokud chcete přebít pořadí výše)
-# Příklad: "tm-4668-prima-sport": "open-epg.com",
-FORCE_SOURCE = {
+# Zástupné názvy, které skript automaticky zahodí jako neplatné
+FAKE_TITLES = {
+    "denni blok", "odpoledni blok", "vecerni blok", "nocni blok", "ranni blok",
+    "denny blok", "poobedny blok", "vecerny blok", "nocny blok", "ranny blok",
+    "program", "programme", "no information", "no data", "vysilani", "vysielanie"
 }
 
 def norm(text: str) -> str:
@@ -27,6 +26,10 @@ def norm(text: str) -> str:
     text = text.lower()
     text = re.sub(r"\b(hd|fhd|uhd|4k|sd|tv|sk|cz|hu)\b", "", text)
     return re.sub(r"[^a-z0-9]", "", text)
+
+def is_fake_title(title: str) -> bool:
+    clean = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii").lower().strip()
+    return clean in FAKE_TITLES
 
 def parse_xmltv_time(ts: str) -> datetime | None:
     if not ts:
@@ -45,15 +48,15 @@ with open("channels.csv", encoding="utf-8") as f:
             my_channels.append((cid, name, norm(name)))
 
 out_tv = ET.Element("tv", {"generator-info-name": "GitHub-EPG-Merger"})
-added_channels = {}      # my_cid -> source_url
-max_stop_time = {}       # my_cid -> datetime
+added_channels = {}
+max_stop_time = {}
 successful_sources = 0
 
 for url in EPG_URLS:
     print(f"Stahuji {url} ...")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        with urllib.request.urlopen(req, timeout=120) as resp:
             raw = resp.read()
             if url.endswith(".gz") or raw[:2] == b"\x1f\x8b":
                 raw = gzip.decompress(raw)
@@ -63,17 +66,28 @@ for url in EPG_URLS:
         print(f"VAROVANI: Zdroj {url} selhal ({e}), preskakuji...")
         continue
 
+    # Nejprve posbíráme pořady podle src_id a vyfiltrujeme "Denní blok" apod.
+    progs_by_src = {}
+    for prog in root.findall("programme"):
+        src_id = prog.get("channel", "")
+        title_el = prog.find("title")
+        title_txt = title_el.text if (title_el is not None and title_el.text) else ""
+        if not title_txt or is_fake_title(title_txt):
+            continue
+        progs_by_src.setdefault(src_id, []).append(prog)
+
     matched_ids = {}
     for ch in root.findall("channel"):
         src_id = ch.get("id", "")
+        # Pokud zdroj nemá pro tento kanál žádné reálné pořady, přeskočíme ho
+        if src_id not in progs_by_src:
+            continue
+
         names = [norm(dn.text) for dn in ch.findall("display-name") if dn.text]
         names.append(norm(src_id))
 
         for my_cid, my_name, my_norm in my_channels:
             if my_cid in added_channels:
-                continue
-            forced = FORCE_SOURCE.get(my_cid)
-            if forced and forced not in url:
                 continue
             if src_id == my_cid or (my_norm and my_norm in names):
                 matched_ids.setdefault(src_id, set()).add(my_cid)
@@ -85,11 +99,10 @@ for url in EPG_URLS:
                     ET.SubElement(new_ch, "icon", icon.attrib)
                 added_channels[my_cid] = url
 
-    for prog in root.findall("programme"):
-        src_id = prog.get("channel", "")
-        if src_id in matched_ids:
+    for src_id, my_cids in matched_ids.items():
+        for prog in progs_by_src[src_id]:
             stop_dt = parse_xmltv_time(prog.get("stop", ""))
-            for my_cid in matched_ids[src_id]:
+            for my_cid in my_cids:
                 new_prog = ET.fromstring(ET.tostring(prog))
                 new_prog.set("channel", my_cid)
                 out_tv.append(new_prog)
@@ -111,7 +124,7 @@ for my_cid, my_name, _ in my_channels:
         print(f"[CHYBI] {my_name} ({my_cid})")
     else:
         days = round((max_stop_time[my_cid] - now).total_seconds() / 86400, 1) if my_cid in max_stop_time else 0
-        short_src = src.split("//")[-1]
+        short_src = src.split("/")[-1]
         print(f"[OK] {my_name} -> {short_src} ({days} dni)")
 
 print(f"\nCelkem sparovano: {len(added_channels)} z {len(my_channels)} kanalu.")
