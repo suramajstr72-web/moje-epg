@@ -6,13 +6,18 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
+# Zdroje seřazené od nejdelšího rozsahu (7-14 dní) po záložní (3 dny Skylink)
 EPG_URLS = [
-    "https://epg.lat/files/cz.xml.gz",
-    "https://epg.lat/files/sk.xml.gz",
-    "https://epg.lat/files/hu.xml.gz",
     "https://epgshare01.online/epgshare01/epg_ripper_CZ1.xml.gz",
     "https://epgshare01.online/epgshare01/epg_ripper_SK1.xml.gz",
     "https://epgshare01.online/epgshare01/epg_ripper_HU1.xml.gz",
+    "https://www.open-epg.com/files/czech1.xml.gz",
+    "https://www.open-epg.com/files/czech2.xml.gz",
+    "https://www.open-epg.com/files/slovakia1.xml.gz",
+    "https://www.open-epg.com/files/hungary1.xml.gz",
+    "https://epg.lat/files/cz.xml.gz",
+    "https://epg.lat/files/sk.xml.gz",
+    "https://epg.lat/files/hu.xml.gz",
     "https://raw.githubusercontent.com/370network/skylink-xmltv/main/a3b_a1.xml.gz",
 ]
 
@@ -56,9 +61,8 @@ ALIASES = {
 }
 
 FAKE_WORDS = (
-    "denni blok", "odpoledni blok", "vecerni blok", "nocni blok", "ranni blok",
-    "denny blok", "poobedny blok", "vecerny blok", "nocny blok", "ranny blok",
-    "no information", "no data", "no programme", "no program"
+    "blok", "no information", "no data", "no programme", "no program",
+    "vysilani", "vysielanie", "program", "programme"
 )
 
 def norm(text: str) -> str:
@@ -76,7 +80,7 @@ def expand_names(name: str) -> set[str]:
 
 def is_real_title(title: str) -> bool:
     clean = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii").lower().strip()
-    if not clean or clean in ("program", "programme", "vysilani", "vysielanie"):
+    if not clean or len(clean) < 2:
         return False
     return not any(fw in clean for fw in FAKE_WORDS)
 
@@ -96,6 +100,7 @@ with open("channels.csv", encoding="utf-8") as f:
         if cid and name:
             my_channels.append((cid, name, expand_names(name)))
 
+# my_cid -> (max_stop_timestamp, pocet_poradu, source_url, channel_elem, list_of_progs)
 best_for_channel = {}
 successful_sources = 0
 
@@ -109,34 +114,43 @@ for url in EPG_URLS:
                 raw = gzip.decompress(raw)
         root = ET.fromstring(raw)
         successful_sources += 1
-        print(f"OK: {url} stazeno.")
     except Exception as e:
         print(f"VAROVANI: {url} selhalo ({e}), preskakuji...")
         continue
 
     progs_by_src = {}
+    max_stop_by_src = {}
     for prog in root.findall("programme"):
         src_id = prog.get("channel", "")
         title_el = prog.find("title")
         title_txt = title_el.text if (title_el is not None and title_el.text) else ""
         if is_real_title(title_txt):
             progs_by_src.setdefault(src_id, []).append(prog)
+            st = parse_xmltv_time(prog.get("stop", ""))
+            if st:
+                ts_val = st.timestamp()
+                if ts_val > max_stop_by_src.get(src_id, 0):
+                    max_stop_by_src[src_id] = ts_val
 
     for ch in root.findall("channel"):
         src_id = ch.get("id", "")
         progs = progs_by_src.get(src_id)
-        if not progs or len(progs) < 5:
+        if not progs or len(progs) < 20:
             continue
 
         src_names = {norm(dn.text) for dn in ch.findall("display-name") if dn.text}
         src_names.add(norm(src_id))
         src_names.add(norm(src_id.split(".")[0]))
+        src_max_stop = max_stop_by_src.get(src_id, 0)
 
         for my_cid, my_name, my_aliases in my_channels:
             if src_id == my_cid or (my_aliases & src_names):
                 prev = best_for_channel.get(my_cid)
-                if prev is None or len(progs) > prev[0]:
-                    best_for_channel[my_cid] = (len(progs), url, ch, progs)
+                # Rozhoduje nejdelší časový dosah (rozdíl > 12 hodin), při shodě počet pořadů
+                is_longer = prev is None or (src_max_stop > prev[0] + 43200)
+                is_same_len_more_progs = prev is not None and abs(src_max_stop - prev[0]) <= 43200 and len(progs) > prev[1]
+                if is_longer or is_same_len_more_progs:
+                    best_for_channel[my_cid] = (src_max_stop, len(progs), url, ch, progs)
 
 if successful_sources == 0:
     raise RuntimeError("Nepodarilo se stahnout zadny EPG zdroj!")
@@ -144,14 +158,14 @@ if successful_sources == 0:
 out_tv = ET.Element("tv", {"generator-info-name": "GitHub-EPG-Merger"})
 now = datetime.now(timezone.utc)
 
-print("\n=== VYSLEDEK PAROVANI (POUZE REALNE PORADY) ===")
+print("\n=== VYSLEDEK PAROVANI (PODLE NEJDELSIHO DOSAHU) ===")
 for my_cid, my_name, _ in my_channels:
     entry = best_for_channel.get(my_cid)
     if not entry:
         print(f"[CHYBI] {my_name} ({my_cid})")
         continue
 
-    count, src_url, src_ch, progs = entry
+    max_ts, count, src_url, src_ch, progs = entry
     new_ch = ET.SubElement(out_tv, "channel", {"id": my_cid})
     dn = ET.SubElement(new_ch, "display-name")
     dn.text = my_name
@@ -159,16 +173,12 @@ for my_cid, my_name, _ in my_channels:
     if icon is not None:
         ET.SubElement(new_ch, "icon", icon.attrib)
 
-    max_stop = None
     for prog in progs:
         new_prog = ET.fromstring(ET.tostring(prog))
         new_prog.set("channel", my_cid)
         out_tv.append(new_prog)
-        st = parse_xmltv_time(prog.get("stop", ""))
-        if st and (max_stop is None or st > max_stop):
-            max_stop = st
 
-    days = round((max_stop - now).total_seconds() / 86400, 1) if max_stop else 0
+    days = round((max_ts - now.timestamp()) / 86400, 1) if max_ts else 0
     short_src = src_url.split("/")[-1]
     print(f"[OK] {my_name} -> {short_src} | {count} poradu ({days} dni)")
 
@@ -176,4 +186,4 @@ xml_bytes = ET.tostring(out_tv, encoding="utf-8", xml_declaration=True)
 with gzip.open("epg.xml.gz", "wb") as f:
     f.write(xml_bytes)
 
-print(f"\nHOTOVO: Celkem sparovano {len(best_for_channel)} z {len(my_channels)} kanalu.")
+print(f"\nHOTOVO: Sparovano {len(best_for_channel)} z {len(my_channels)} kanalu.")
