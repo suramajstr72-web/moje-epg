@@ -5,11 +5,11 @@ import unicodedata
 import urllib.request
 import xml.etree.ElementTree as ET
 
-# Hlavní a záložní EPG zdroje (CZ, SK, HU)
+# Aktuální funkční EPG zdroje (CZ, SK, HU)
 EPG_URLS = [
-    "https://epg.ovh/cz.gz",
-    "https://epg.ovh/sk.gz",
-    "https://epg.ovh/hu.gz",
+    "https://epg.pw/xmltv/epg_CZ.xml.gz",
+    "https://epg.pw/xmltv/epg_SK.xml.gz",
+    "https://epg.pw/xmltv/epg_HU.xml.gz",
     "https://iptv-org.github.io/epg/guides/cz.xml",
     "https://iptv-org.github.io/epg/guides/sk.xml",
     "https://iptv-org.github.io/epg/guides/hu.xml",
@@ -37,12 +37,13 @@ for url in EPG_URLS:
     print(f"Stahuji {url} ...")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with urllib.request.urlopen(req, timeout=90) as resp:
             raw = resp.read()
             if url.endswith(".gz") or raw[:2] == b"\x1f\x8b":
                 raw = gzip.decompress(raw)
         root = ET.fromstring(raw)
         successful_sources += 1
+        print(f"OK: {url} nacteno.")
     except Exception as e:
         print(f"VAROVANI: Zdroj {url} selhal ({e}), preskakuji...")
         continue
