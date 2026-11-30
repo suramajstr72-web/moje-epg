@@ -1,4 +1,3 @@
-} kanalu.")
 import csv
 import gzip
 import re
@@ -7,7 +6,6 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
-# Ověřené funkční zdroje pro CZ / SK / HU (2026)
 EPG_URLS = [
     "https://epg.lat/files/cz.xml.gz",
     "https://epg.lat/files/sk.xml.gz",
@@ -18,7 +16,6 @@ EPG_URLS = [
     "https://raw.githubusercontent.com/370network/skylink-xmltv/main/a3b_a1.xml.gz",
 ]
 
-# Překladový slovník názvů, které se v XMLTV píšou jinak než ve vašem CSV
 ALIASES = {
     "jednotka": ["jednotka", "rtvs1", "stvr1"],
     "dvojka": ["dvojka", "rtvs2", "stvr2"],
@@ -91,7 +88,6 @@ def parse_xmltv_time(ts: str) -> datetime | None:
         return None
     return datetime.strptime(m.group(1), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
 
-# 1. Načtení vašich kanálů z CSV
 my_channels = []
 with open("channels.csv", encoding="utf-8") as f:
     for row in csv.DictReader(f):
@@ -100,7 +96,6 @@ with open("channels.csv", encoding="utf-8") as f:
         if cid and name:
             my_channels.append((cid, name, expand_names(name)))
 
-# Uložíme nejlepší kandidáty pro každý kanál: my_cid -> (pocet_poradu, source_url, channel_elem, list_of_progs)
 best_for_channel = {}
 successful_sources = 0
 
@@ -119,7 +114,6 @@ for url in EPG_URLS:
         print(f"VAROVANI: {url} selhalo ({e}), preskakuji...")
         continue
 
-    # Posbíráme jen skutečné pořady (bez "Denní blok" apod.)
     progs_by_src = {}
     for prog in root.findall("programme"):
         src_id = prog.get("channel", "")
@@ -128,11 +122,9 @@ for url in EPG_URLS:
         if is_real_title(title_txt):
             progs_by_src.setdefault(src_id, []).append(prog)
 
-    # Najdeme shodu kanálů
     for ch in root.findall("channel"):
         src_id = ch.get("id", "")
         progs = progs_by_src.get(src_id)
-        # Pokud má zdroj méně než 5 reálných pořadů, jde o prázdný/falešný kanál -> ignorujeme
         if not progs or len(progs) < 5:
             continue
 
@@ -143,14 +135,12 @@ for url in EPG_URLS:
         for my_cid, my_name, my_aliases in my_channels:
             if src_id == my_cid or (my_aliases & src_names):
                 prev = best_for_channel.get(my_cid)
-                # Vybereme zdroj, který má pro tento kanál VÍCE reálných pořadů
                 if prev is None or len(progs) > prev[0]:
                     best_for_channel[my_cid] = (len(progs), url, ch, progs)
 
 if successful_sources == 0:
     raise RuntimeError("Nepodarilo se stahnout zadny EPG zdroj!")
 
-# 2. Sestavení výsledného XMLTV
 out_tv = ET.Element("tv", {"generator-info-name": "GitHub-EPG-Merger"})
 now = datetime.now(timezone.utc)
 
