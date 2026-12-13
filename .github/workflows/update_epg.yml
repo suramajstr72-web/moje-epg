@@ -2,11 +2,15 @@ name: Aktualizace EPG
 
 on:
   schedule:
-    - cron: '0 2 * * *'
+    - cron: '15 2,14 * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: moje-epg-publish
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -16,12 +20,67 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
       - name: Vygenerovat EPG
-        run: python generate_epg.py
-      - name: Ulozit epg.xml na GitHub
+        run: |
+          rm -f -- epg.xml.gz
+          python generate_epg.py
+
+      - name: Overit a rozbalit EPG pro TiviMate
+        run: |
+          python - <<'PY'
+          import gzip
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          def xmltv_time(value):
+              m = re.fullmatch(r"(\d{14})(?:\s*([+-]\d{4}|Z|UTC|GMT))?", (value or "").strip())
+              if not m:
+                  return None
+              stamp, offset = m.groups()
+              try:
+                  return datetime.strptime(stamp + (offset if offset and offset[0] in "+-" else "+0000"), "%Y%m%d%H%M%S%z")
+              except ValueError:
+                  return None
+
+          with gzip.open("epg.xml.gz", "rb") as source:
+              data = source.read()
+          root = ET.fromstring(data)
+          if root.tag != "tv":
+              raise SystemExit("Neplatny format XMLTV: chybi korenovy element tv.")
+          channel_ids = {row.get("id") for row in root.findall("channel") if row.get("id")}
+          now = datetime.now(timezone.utc)
+          upcoming = set()
+          count = 0
+          for programme in root.findall("programme"):
+              channel = programme.get("channel")
+              if channel not in channel_ids:
+                  continue
+              start = xmltv_time(programme.get("start"))
+              stop = xmltv_time(programme.get("stop"))
+              if start and stop and start < stop and stop > now:
+                  count += 1
+                  upcoming.add(channel)
+          if not upcoming:
+              raise SystemExit("Novy EPG nema zadne aktualni ani budouci porady; puvodni epg.xml zustava beze zmeny.")
+
+          temporary = Path("epg.xml.tmp")
+          temporary.write_bytes(data)
+          os.replace(temporary, "epg.xml")
+          print(f"EPG OK: {count} aktualnich a budoucich poradu pro {len(upcoming)} z {len(channel_ids)} kanalu ve vystupu.")
+          PY
+
+      - name: Zverejnit epg.xml na GitHubu
         run: |
           git config user.name "EPG Bot"
           git config user.email "bot@users.noreply.github.com"
-          git add epg.xml
-          git commit -m "Aktualizace EPG" || exit 0
+          git add -- epg.xml
+          if git diff --cached --quiet -- epg.xml; then
+            echo "EPG je beze zmeny."
+            exit 0
+          fi
+          git commit -m "Aktualizace EPG"
           git push
