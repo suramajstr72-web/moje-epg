@@ -51,6 +51,100 @@ jobs:
           root = ET.fromstring(data)
           if root.tag != "tv":
               raise SystemExit("Neplatny format XMLTV: chybi korenovy element tv.")
+          from collections import defaultdict
+          from datetime import time, timedelta
+          from urllib.request import Request, urlopen
+          from zoneinfo import ZoneInfo
+          from copy import deepcopy
+          from io import BytesIO
+
+          # These are explicit, checked Czech IDs in the same CZ source the generator already uses.
+          url = "https://epgshare01.online/epgshare01/epg_ripper_CZ1.xml.gz"
+          request = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+          with urlopen(request, timeout=60) as response:
+              payload = response.read(20_000_001)
+          if len(payload) > 20_000_000:
+              raise SystemExit("Overeny zdroj CZ je prilis velky.")
+          with gzip.GzipFile(fileobj=BytesIO(payload)) as source:
+              checked = ET.fromstring(source.read(200_000_000))
+          if checked.tag != "tv":
+              raise SystemExit("Overeny zdroj CZ neni XMLTV.")
+
+          prague = ZoneInfo("Europe/Prague")
+          now = datetime.now(timezone.utc)
+          rules = {
+              "tm-6108-ct-:d---ct-art": ("ČT :D / ČT art", ("ČT.:D.cz", "ČT.art.cz")),
+              "132-nova-cinema": ("Nova Cinema HD", ("Nova.Cinema.cz",)),
+              "712-nova-krimi": ("Nova Krimi HD", ("Nova.Krimi.cz",)),
+              "72-filmbox+-one": ("Filmbox+ one", ("Filmbox+.one.cz",)),
+          }
+          programmes = defaultdict(list)
+          for programme in checked.findall("programme"):
+              programmes[programme.get("channel")].append(programme)
+
+          invalid_titles = {
+              "no data", "no information", "no programme", "no program",
+              "bez programu", "žádná data", "vysílání ukončeno", "program není k dispozici",
+          }
+          def exact_entries(source_id, target_id):
+              for programme in programmes[source_id]:
+                  title = " ".join((programme.findtext("title") or "").casefold().split())
+                  start = xmltv_time(programme.get("start"))
+                  stop = xmltv_time(programme.get("stop"))
+                  if not title or title in invalid_titles or not start or not stop or start >= stop:
+                      continue
+                  row = deepcopy(programme)
+                  row.set("channel", target_id)
+                  if source_id in ("ČT.:D.cz", "ČT.art.cz"):
+                      start, stop = start.astimezone(prague), stop.astimezone(prague)
+                      day = start.date()
+                      if source_id == "ČT.:D.cz":
+                          window_start = datetime.combine(day, time(6), prague)
+                          window_stop = datetime.combine(day, time(20), prague)
+                      else:
+                          if start.time() < time(6):
+                              day -= timedelta(days=1)
+                          window_start = datetime.combine(day, time(20), prague)
+                          window_stop = datetime.combine(day + timedelta(days=1), time(6), prague)
+                      start, stop = max(start, window_start), min(stop, window_stop)
+                      if start >= stop:
+                          continue
+                      row.set("start", start.strftime("%Y%m%d%H%M%S %z"))
+                      row.set("stop", stop.strftime("%Y%m%d%H%M%S %z"))
+                  yield start, stop, row
+
+          replacements = {}
+          for target, (name, source_ids) in rules.items():
+              entries = []
+              for source_id in source_ids:
+                  selected = list(exact_entries(source_id, target))
+                  if not any(stop > now and start < now + timedelta(hours=36) for start, stop, _ in selected):
+                      raise SystemExit(f"Overeny program chybi: {name} ({source_id}); ponechavam posledni zverejneny soubor.")
+                  entries.extend(selected)
+              entries.sort(key=lambda t: (t[0], t[1]))
+              unique = {}
+              for start, stop, row in entries:
+                  unique.setdefault((start, stop, row.findtext("title")), row)
+              replacements[target] = list(unique.values())
+              print(f"Overene prirazeni: {name} ({target}): {len(unique)} poradu")
+
+          old_channels = {}
+          for row in list(root):
+              if row.tag == "programme" and row.get("channel") in rules:
+                  root.remove(row)
+              if row.tag == "channel" and row.get("id") in rules:
+                  old_channels.setdefault(row.get("id"), row)
+                  root.remove(row)
+
+          # Keep the old display name and logo when available; the TiviMate ID never changes.
+          for target, (name, _) in rules.items():
+              ch = old_channels.get(target)
+              if ch is None:
+                  ch = ET.Element("channel", {"id": target})
+                  ET.SubElement(ch, "display-name").text = name
+              root.insert(0, ch)
+              root.extend(replacements[target])
+
           channel_ids = {row.get("id") for row in root.findall("channel") if row.get("id")}
           now = datetime.now(timezone.utc)
           upcoming = set()
@@ -68,7 +162,7 @@ jobs:
               raise SystemExit("Novy EPG nema zadne aktualni ani budouci porady; puvodni epg.xml zustava beze zmeny.")
 
           temporary = Path("epg.xml.tmp")
-          temporary.write_bytes(data)
+          temporary.write_bytes(ET.tostring(root, encoding="utf-8", xml_declaration=True))
           os.replace(temporary, "epg.xml")
           print(f"EPG OK: {count} aktualnich a budoucich poradu pro {len(upcoming)} z {len(channel_ids)} kanalu ve vystupu.")
           PY
