@@ -23,6 +23,7 @@ jobs:
 
       - name: Vygenerovat EPG
         run: |
+          cp -- epg.xml epg.previous.xml
           rm -f -- epg.xml.gz
           python generate_epg.py
 
@@ -165,6 +166,215 @@ jobs:
           temporary.write_bytes(ET.tostring(root, encoding="utf-8", xml_declaration=True))
           os.replace(temporary, "epg.xml")
           print(f"EPG OK: {count} aktualnich a budoucich poradu pro {len(upcoming)} z {len(channel_ids)} kanalu ve vystupu.")
+          PY
+
+      - name: Opravit presna regionalni prirazeni
+        run: |
+          python - epg.xml epg.xml --previous epg.previous.xml <<'PY'
+          """Presná regionální mapování pro XMLTV. Identifikátory playlistu zůstávají stejné."""
+          import argparse
+          import gzip
+          from io import BytesIO
+          from urllib.parse import quote
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+          from collections import defaultdict
+          from concurrent.futures import ThreadPoolExecutor
+          from copy import deepcopy
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+
+          SHARE = 'https://epgshare01.online/epgshare01/epg_ripper_{}1.xml.gz'
+          CANAL = 'https://services.mujtvprogram.cz/tvprogram2services/services/tvprogrammelist_mobile.php'
+          PUBLIC_CANAL = 'https://ponuka.canalplus.com/program/'
+          # target ID: country feed and exact channel ID. Don't infer from the station name or period of coverage.
+          RULES = {
+           '1162-prima-sk': ('SK','Prima.SK.HD.sk'), 'prima-plus-hd': ('SK','Prima.SK.HD.sk'),
+           '220-prima-cool':('CZ','Prima.Cool.cz'), '15562-prima-cool-sk':('CZ','Prima.COOL.SK.cz'),
+           '496-prima-love':('CZ','Prima.LOVE.cz'), '15587-prima-love-sk':('CZ','Prima.LOVE.SK.cz'),
+           '1196-prima-krimi':('CZ','Prima.Krimi.cz'), '15648-prima-krimi-sk':('CZ','Prima.KRIMI.SK.cz'),
+           '8-markiza':('SK','Markíza.HD.sk'), '1335-markiza-+1':('SK','Markíza.HD.sk'),
+           'tm-4460-markiza-int.':('CZ','Markíza.International.cz'),
+           '15402-markiza-krimi':('SK','Markíza.KRIMI.HD.sk'), '15568-markiza-klasik':('SK','Markíza.Klasik.HD.sk'),
+           '33-joj':('SK','JOJ.HD.sk'),
+           '72-filmbox+-one':('CZ','Filmbox+.one.cz'), '76-filmbox+-love&crime':('CZ','Filmbox+.love&crime.cz'),
+           '576-filmbox+-comedy':('CZ','Filmbox+.comedy.cz'), '182-filmbox+-emotion':('CZ','Filmbox+.emotion.cz'),
+           '592-filmbox+-hits':('CZ','Filmbox+.hits.cz'),
+           '6-hbo':('CZ','HBO.cz'),'54-hbo2':('CZ','HBO2.cz'),'115-hbo3':('CZ','HBO3.cz'),
+           '66-cinemax':('CZ','Cinemax.cz'),'80-cinemax-2':('CZ','Cinemax.2.cz'),
+           '15476-canal+-action':('SK','CANAL+.Action.HD.sk'),
+           'tm-4559-canal+-sport':('SK','CANAL+.Sport.HD.sk'),'15537-canal+-sport-2':('CZ','Canal.plus.Sport.2.cz'),
+           '570-film-europe':('CZ','Film.Europe.cz'),'1341-film-europe-+':('CZ','Film.Europe.+.cz'),
+           'tm-6050-sport1':('CZ','Sport1.cz'), '687-kanal1-sport':('CZ','Kanal1.Sport.cz'),
+           '800-kanal1-xtra':('CZ','Kanal1.Xtra.cz'), '549-tlc':('CZ','TLC.cz'),
+           '254-nickelodeon':('CZ','Nickelodeon.cz'),'1314-nicktoons':('CZ','Nicktoons.cz'),
+           '561-cartoon-network+tcm-(hu)':('CZ','Cartoon.Network+TCM.(hu).cz'),
+           'mag-4248-nickelodeon-hu':('HU','Nickelodeon.hu'),
+           '96-duna':('HU','Duna.TV.hu'),'128-duna-world':('HU','Duna.World.hu'),'94-tv2':('HU','TV2.hu'),
+           'tm-4651-music-box-classic':('CZ','Music.Box.Classic.cz'),
+           'tm-4650-music-box-dance':('CZ','Music.Box.Dance.cz'),
+           'mag-4649-music-box-hits':('CZ','Music.Box.Hits.cz'),
+           **{f'tm-{4556+i}-canal+-sport-{i}':('SK',f'CANAL+.Sport.{i}.HD.sk') for i in range(4,9)}
+          }
+          MOVIES = {
+           'canal-plus.satelitnatv.sk': ('CANAL+', 1254, 'canalplus'),
+           'canal-plus-drama.satelitnatv.sk': ('CANAL+ Drama', 1258, 'canalplus-drama'),
+           'canal-plus-classics.satelitnatv.sk': ('CANAL+ Classics', 1256, 'canalplus-classics'),
+          }
+          NAMES = {'1162-prima-sk': ['Prima SK HD','Prima Plus HD','Prima SK','Prima Plus'],
+                   'prima-plus-hd':['Prima Plus HD','Prima Plus','Prima SK HD'],
+                   **{k:[v[0]] for k,v in MOVIES.items()}}
+          NOW=datetime.now(timezone.utc)
+          UTC=timezone.utc
+
+          def ts(x):
+              m=re.fullmatch(r'(\d{14})(?:\s*([+-]\d{4}|Z|UTC|GMT))?', (x or '').strip())
+              if not m:
+                  return None
+              d,z=m.groups()
+              try:
+                  return datetime.strptime(d+(z if z and z[0] in '+-' else '+0000'), '%Y%m%d%H%M%S%z')
+              except ValueError:
+                  return None
+
+          def fetch(url, max_bytes):
+              with urlopen(Request(url,headers={'User-Agent':'Mozilla/5.0'}),timeout=23) as r:
+                  content=r.read(max_bytes+1)
+              if len(content)>max_bytes:
+                  raise ValueError('zdroj překročil velikost')
+              return content
+
+          def safe(job):
+              try:
+                  return job()
+              except Exception as exc:
+                  print('Zdroj nedostupný:', str(exc), file=sys.stderr)
+                  return None
+
+          def regional(code, cache):
+              filename=cache/f'share_{code.lower()}.gz' if cache else None
+              raw=filename.read_bytes() if filename and filename.exists() else fetch(SHARE.format(code),20_000_000)
+              selected={c for lc,c in RULES.values() if lc==code}
+              found=defaultdict(list)
+              with gzip.GzipFile(fileobj=BytesIO(raw)) as stream:
+                  context=ET.iterparse(stream,events=('start','end'))
+                  _,root=next(context)
+                  if root.tag!='tv':
+                      raise ValueError('Očekáván XMLTV')
+                  for action,e in context:
+                      if action=='end' and e.tag in {'channel','programme'}:
+                          if e.tag=='programme' and e.get('channel') in selected:
+                              found[e.get('channel')].append(e)
+                          root.remove(e)
+              return found
+
+          def canal_day(cid,day):
+              raw=fetch(f'{CANAL}?day={day}&channel_cid={cid}',2_000_000)
+              root=ET.fromstring(raw)
+              if root.tag!='tv-program-programmes':
+                  raise ValueError('Nečekaný formát programu CANAL+')
+              out=[]
+              for src in root.findall('programme'):
+                  title=(src.findtext('name') or '').strip()
+                  try:
+                      a,b=(datetime.fromtimestamp(int(src.findtext(field)),UTC) for field in ('startDateTimeInSec','endDateTimeInSec'))
+                  except (ValueError,TypeError,OverflowError,OSError):
+                      continue
+                  if not title or not NOW-timedelta(days=2)<a<NOW+timedelta(days=9) or not a<b:
+                      continue
+                  if title.lower().startswith(('přestávka','prestávka')):
+                      continue
+                  el=ET.Element('programme',start=a.strftime('%Y%m%d%H%M%S %z'),stop=b.strftime('%Y%m%d%H%M%S %z'))
+                  ET.SubElement(el,'title',lang='cs').text=title
+                  if src.findtext('shortDescription'):
+                      ET.SubElement(el,'desc',lang='cs').text=src.findtext('shortDescription')
+                  out.append(el)
+              return out
+
+          def clean(rows,target):
+              # Deduplicate starts within the same schedule and preserve declared times, including DST.
+              out={}
+              shift=timedelta(hours=1 if target=='1335-markiza-+1' else 0)
+              for src in rows:
+                  a,b=ts(src.get('start')),ts(src.get('stop'))
+                  title=' '.join((src.findtext('title') or '').casefold().split())
+                  if a is None or b is None or a>=b or not title or title in {'no data','no information','bez programu','bez vysielania','program není k dispozici'}:
+                      continue
+                  a,b=a+shift,b+shift
+                  if a>=NOW+timedelta(days=15) or b<=NOW-timedelta(days=1):
+                      continue
+                  el=deepcopy(src)
+                  el.set('channel',target)
+                  if shift:
+                      el.set('start',a.strftime('%Y%m%d%H%M%S %z'))
+                      el.set('stop',b.strftime('%Y%m%d%H%M%S %z'))
+                  out.setdefault(a,el)
+              return [out[t] for t in sorted(out)]
+
+          def has_recent(rows):
+              return sum(ts(e.get('stop'))>NOW and ts(e.get('start'))<NOW+timedelta(hours=36) for e in rows)>=2
+
+          def main():
+              parser=argparse.ArgumentParser()
+              parser.add_argument('input',type=Path);parser.add_argument('output',type=Path)
+              parser.add_argument('--previous',type=Path);parser.add_argument('--cache',type=Path)
+              args=parser.parse_args()
+              with ThreadPoolExecutor(max_workers=8) as pool:
+                  futures={country:pool.submit(safe,lambda c=country:regional(c,args.cache)) for country in {'CZ','SK','HU'}}
+                  days={(i,d):pool.submit(safe,lambda i=i,d=d:canal_day(i,d)) for _,i,_ in MOVIES.values() for d in range(7)}
+                  feeds={c:(f.result() or {}) for c,f in futures.items()}
+                  canal={i:[x for d in range(7) for x in (days[i,d].result() or [])] for _,i,_ in MOVIES.values()}
+              root=ET.parse(args.input).getroot()
+              previous=ET.parse(args.previous).getroot() if args.previous and args.previous.exists() else root
+              fixed=set(RULES)|set(MOVIES)
+              old_ch={e.get('id'):e for e in previous.findall('channel')}
+              old_rows=defaultdict(list)
+              for e in previous.findall('programme'):
+                  if e.get('channel') in fixed:
+                      old_rows[e.get('channel')].append(e)
+              new_ch=[]; new_rows=[]
+              for target in sorted(fixed):
+                  if target in MOVIES:
+                      _,i,page=MOVIES[target];rows=canal[i];verified=PUBLIC_CANAL+page+'/'
+                  else:
+                      c,src=RULES[target];rows=feeds[c].get(src,[]);verified=SHARE.format(c)+'#'+quote(src)
+                  found=clean(rows,target)
+                  old=old_ch.get(target)
+                  if not has_recent(found) and old is not None and verified in [e.text for e in old.findall('url')]:
+                      # Already shifted in the previous output: never shift these rows twice.
+                      fallback=old_rows[target]
+                      if has_recent(fallback):
+                          found=fallback
+                  if not has_recent(found):
+                      print(f'BEZ OVĚŘENÝCH DAT {target}; nesouvisející pořady nezveřejňuji.')
+                      continue
+                  names=NAMES.get(target) or ([e.text for e in old.findall('display-name') if e.text] if old is not None else []) or [target]
+                  channel=ET.Element('channel',id=target)
+                  for name in dict.fromkeys(names):
+                      ET.SubElement(channel,'display-name').text=name
+                  ET.SubElement(channel,'url').text=verified
+                  new_ch.append(channel);new_rows.extend(found)
+                  print(f'OK {target:35} {len(found):4} | '+ ' / '.join(e.findtext('title') for e in found if ts(e.get('stop'))>NOW).split(' / ',3)[0])
+              if len(new_ch)<len(fixed)*0.85:
+                  raise SystemExit('Příliš málo přesných zdrojů; dosavadní epg.xml má zůstat beze změny.')
+              channels=[e for e in root.findall('channel') if e.get('id') not in fixed]
+              index={e.get('id') for e in channels+new_ch}
+              if len(index)!=len(channels)+len(new_ch):
+                  raise SystemExit('Výstup obsahuje duplicitní XMLTV ID')
+              base=[e for e in root.findall('programme') if e.get('channel') not in fixed]
+              if any(e.get('channel') not in index for e in base+new_rows):
+                  raise SystemExit('Výstup obsahuje pořad bez odpovídající stanice')
+              result=ET.Element('tv',root.attrib)
+              result.extend(channels+new_ch+base+new_rows)
+              tmp=args.output.with_suffix('.tmp')
+              ET.ElementTree(result).write(tmp, encoding='utf-8',xml_declaration=True)
+              tmp.replace(args.output)
+              print(f'Výsledný EPG: {len(index)} stanic, {len(new_ch)} pevných mapování, {len(base)+len(new_rows)} pořadů celkem.')
+
+          if __name__=='__main__':
+              main()
           PY
 
       - name: Zverejnit epg.xml na GitHubu
